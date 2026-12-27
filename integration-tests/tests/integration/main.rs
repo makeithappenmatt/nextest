@@ -1733,14 +1733,11 @@ fn backtrace_has_source() {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn test_archive_includes_packed_split_debug_info() {
-    let env_info = set_env_vars_for_test();
-    let temp_dir = Utf8TempDir::new().expect("created a temp dir");
-    let temp_root = temp_dir
-        .path()
-        .canonicalize_utf8()
-        .expect("canonicalized temp dir");
+fn check_split_debug_info_archive(
+    env_info: &TestEnvInfo,
+    temp_root: &Utf8Path,
+    rustflags: Option<&str>,
+) {
     let project_root = temp_root.join("project");
     write_split_debug_info_project(&project_root);
 
@@ -1748,22 +1745,27 @@ fn test_archive_includes_packed_split_debug_info() {
     let target_dir = temp_root.join("target");
     let archive_file = temp_root.join("split-debug-info.tar.zst");
 
-    let archive_output = CargoNextestCli::for_test(&env_info)
-        .current_dir(&project_root)
-        .args([
-            "--manifest-path",
-            manifest_path.as_str(),
-            "archive",
-            "--archive-file",
-            archive_file.as_str(),
-            "--workspace",
-            "--all-targets",
-            "--target-dir",
-            target_dir.as_str(),
-        ])
-        .env("RUSTFLAGS", "-C split-debuginfo=packed")
-        .unchecked(true)
-        .output();
+    let mut archive_cli = CargoNextestCli::for_test(env_info);
+    archive_cli.current_dir(&project_root).args([
+        "--manifest-path",
+        manifest_path.as_str(),
+        "archive",
+        "--archive-file",
+        archive_file.as_str(),
+        "--workspace",
+        "--all-targets",
+        "--target-dir",
+        target_dir.as_str(),
+    ]);
+    match rustflags {
+        Some(flags) => {
+            archive_cli.env("RUSTFLAGS", flags);
+        }
+        None => {
+            archive_cli.env_remove("RUSTFLAGS");
+        }
+    }
+    let archive_output = archive_cli.unchecked(true).output();
     assert!(
         archive_output.exit_status.success(),
         "archive command failed: {archive_output}"
@@ -1780,7 +1782,7 @@ fn test_archive_includes_packed_split_debug_info() {
         paths
             .iter()
             .any(|path| { path.to_string().contains(".dSYM/Contents/Resources/DWARF/") }),
-        "packed split debug info was missing from the archive: {paths:?}"
+        "split debug info was missing from the archive: {paths:?}"
     );
 
     // Remove the original build directory so that symbolization can only
@@ -1789,7 +1791,7 @@ fn test_archive_includes_packed_split_debug_info() {
     let extract_dir = temp_root.join("extract");
     fs::create_dir_all(&extract_dir).unwrap();
 
-    let run_output = CargoNextestCli::for_test(&env_info)
+    let run_output = CargoNextestCli::for_test(env_info)
         .current_dir(&project_root)
         .args([
             "run",
@@ -1804,6 +1806,32 @@ fn test_archive_includes_packed_split_debug_info() {
         run_output.exit_status.success(),
         "running tests from the archive failed: {run_output}"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_archive_includes_packed_split_debug_info() {
+    let env_info = set_env_vars_for_test();
+    let temp_dir = Utf8TempDir::new().expect("created a temp dir");
+    let temp_root = temp_dir
+        .path()
+        .canonicalize_utf8()
+        .expect("canonicalized temp dir");
+
+    check_split_debug_info_archive(&env_info, &temp_root, Some("-C split-debuginfo=packed"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_archive_includes_unpacked_split_debug_info() {
+    let env_info = set_env_vars_for_test();
+    let temp_dir = Utf8TempDir::new().expect("created a temp dir");
+    let temp_root = temp_dir
+        .path()
+        .canonicalize_utf8()
+        .expect("canonicalized temp dir");
+
+    check_split_debug_info_archive(&env_info, &temp_root, None);
 }
 
 fn check_archive_contents(
@@ -1954,6 +1982,12 @@ fn create_archive_with_args(
     let snapshot_name = match uds_created {
         UdsStatus::Created | UdsStatus::NotRequested => snapshot_name.to_string(),
         UdsStatus::NotCreated => format!("{snapshot_name}_without_uds"),
+    };
+    // On macOS, archives include split debug info and emit an extra warning.
+    let snapshot_name = if cfg!(target_os = "macos") {
+        format!("{snapshot_name}_macos")
+    } else {
+        snapshot_name
     };
 
     if check_output {

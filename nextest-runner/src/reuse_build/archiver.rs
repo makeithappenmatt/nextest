@@ -16,6 +16,8 @@ use crate::{
 };
 use atomicwrites::{AtomicFile, OverwriteBehavior};
 use camino::{Utf8Path, Utf8PathBuf};
+#[cfg(target_os = "macos")]
+use camino_tempfile::{Builder as TempDirBuilder, Utf8TempDir};
 use core::fmt;
 use guppy::{PackageId, graph::PackageGraph};
 use nextest_filtering::EvalContext;
@@ -26,6 +28,8 @@ use std::{
     sync::Arc,
     time::{Instant, SystemTime},
 };
+#[cfg(target_os = "macos")]
+use std::{io::Read, process::Command};
 use tracing::{debug, trace};
 use zstd::Encoder;
 
@@ -470,6 +474,10 @@ impl<'a, W: Write> Archiver<'a, W> {
         // Write all discovered binaries into the archive. Test binaries
         // are in the build directory (never uplifted by Cargo).
         let mut split_debug_info_warning_emitted = false;
+        #[cfg(target_os = "macos")]
+        let mut split_debug_info_temp_dir = None;
+        #[cfg(target_os = "macos")]
+        let mut split_debug_info_temp_index = 0;
         for binary in &self.binary_list.rust_binaries {
             let rel_path = binary
                 .path
@@ -491,20 +499,45 @@ impl<'a, W: Write> Archiver<'a, W> {
                     continue;
                 };
 
-                if !split_debug_info_warning_emitted {
-                    callback(ArchiveEvent::SplitDebugInfoIncluded)
-                        .map_err(ArchiveCreateError::ReporterIo)?;
-                    split_debug_info_warning_emitted = true;
-                }
-
-                self.append_path_recursive(
-                    ArchiveStep::SplitDebugInfo,
+                self.append_split_debug_info(
                     &src_path,
                     &rel_path,
-                    RecursionDepth::Infinite,
-                    false,
+                    &mut split_debug_info_warning_emitted,
                     callback,
                 )?;
+            }
+
+            #[cfg(target_os = "macos")]
+            if binary.split_debug_info_paths.is_empty() && binary.has_debug_info {
+                // Unpacked split debug info on macOS consists of object files
+                // rather than a `.dSYM` bundle reported by Cargo. Generate a
+                // bundle while the object files are still present so it can
+                // be relocated with the binary.
+                let adjacent_dsym_path = Utf8PathBuf::from(format!("{}.dSYM", binary.path));
+                if adjacent_dsym_path.exists() {
+                    if let Some((src_path, rel_path)) =
+                        self.split_debug_info_path(&adjacent_dsym_path)
+                    {
+                        self.append_split_debug_info(
+                            &src_path,
+                            &rel_path,
+                            &mut split_debug_info_warning_emitted,
+                            callback,
+                        )?;
+                    }
+                } else if let Some(dsym_path) = generate_dsym(
+                    &binary.path,
+                    &mut split_debug_info_temp_dir,
+                    &mut split_debug_info_temp_index,
+                )? {
+                    let archive_path = Utf8PathBuf::from(format!("{rel_path}.dSYM"));
+                    self.append_split_debug_info(
+                        &dsym_path,
+                        &archive_path,
+                        &mut split_debug_info_warning_emitted,
+                        callback,
+                    )?;
+                }
             }
         }
         for non_test_binary in self.binary_list.rust_build_meta.non_test_binaries.files() {
@@ -695,6 +728,32 @@ impl<'a, W: Write> Archiver<'a, W> {
 
         let archive_path = Utf8Path::new("target").join(rel_path);
         Some((src_path, convert_rel_path_to_forward_slash(&archive_path)))
+    }
+
+    fn append_split_debug_info<F>(
+        &mut self,
+        src_path: &Utf8Path,
+        rel_path: &Utf8Path,
+        warning_emitted: &mut bool,
+        callback: &mut F,
+    ) -> Result<(), ArchiveCreateError>
+    where
+        F: for<'b> FnMut(ArchiveEvent<'b>) -> io::Result<()>,
+    {
+        if !*warning_emitted {
+            callback(ArchiveEvent::SplitDebugInfoIncluded)
+                .map_err(ArchiveCreateError::ReporterIo)?;
+            *warning_emitted = true;
+        }
+
+        self.append_path_recursive(
+            ArchiveStep::SplitDebugInfo,
+            src_path,
+            rel_path,
+            RecursionDepth::Infinite,
+            false,
+            callback,
+        )
     }
 
     fn append_from_memory(&mut self, name: &str, contents: &str) -> Result<(), ArchiveCreateError> {
@@ -890,6 +949,151 @@ fn split_result<T, E>(result: Result<T, E>) -> (Option<T>, Option<E>) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn generate_dsym(
+    binary_path: &Utf8Path,
+    temp_dir: &mut Option<Utf8TempDir>,
+    temp_index: &mut usize,
+) -> Result<Option<Utf8PathBuf>, ArchiveCreateError> {
+    let has_unpacked_debug_info = has_unpacked_debug_info(binary_path).map_err(|error| {
+        ArchiveCreateError::InputFileRead {
+            step: ArchiveStep::SplitDebugInfo,
+            path: binary_path.to_owned(),
+            is_dir: Some(false),
+            error,
+        }
+    })?;
+    if !has_unpacked_debug_info {
+        return Ok(None);
+    }
+
+    let temp_dir = match temp_dir {
+        Some(temp_dir) => temp_dir,
+        None => {
+            let dir = TempDirBuilder::new()
+                .prefix("nextest-dsym-")
+                .tempdir()
+                .map_err(ArchiveCreateError::SplitDebugInfoTempDir)?;
+            temp_dir.insert(dir)
+        }
+    };
+
+    let output_path = temp_dir.path().join(format!("{temp_index}.dSYM"));
+    *temp_index += 1;
+
+    let output = Command::new("dsymutil")
+        .arg(binary_path)
+        .arg("-o")
+        .arg(&output_path)
+        .output()
+        .map_err(|error| ArchiveCreateError::RunDsymutil {
+            binary: binary_path.to_owned(),
+            error,
+        })?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        let stderr = stderr.trim();
+        let message = if stderr.is_empty() {
+            format!("exited with {}", output.status)
+        } else {
+            format!(
+                "exited with {}: {}",
+                output.status,
+                truncate_debug_output(stderr)
+            )
+        };
+        return Err(ArchiveCreateError::DsymutilFailed {
+            binary: binary_path.to_owned(),
+            message,
+        });
+    }
+
+    if stderr.contains("unable to open object file")
+        || stderr.contains("no debug symbols in executable")
+    {
+        debug!(
+            target: "nextest-runner",
+            "not archiving generated dSYM for `{binary_path}`: {}",
+            stderr.trim(),
+        );
+        return Ok(None);
+    }
+
+    if !output_path.exists() {
+        return Err(ArchiveCreateError::DsymutilFailed {
+            binary: binary_path.to_owned(),
+            message: "did not create a dSYM bundle".to_owned(),
+        });
+    }
+
+    Ok(Some(output_path))
+}
+
+#[cfg(target_os = "macos")]
+fn has_unpacked_debug_info(binary_path: &Utf8Path) -> io::Result<bool> {
+    if !is_macho_binary(binary_path)? {
+        return Ok(false);
+    }
+
+    let Some(parent) = binary_path.parent() else {
+        return Ok(false);
+    };
+    let Some(file_name) = binary_path.file_name() else {
+        return Ok(false);
+    };
+
+    for entry in parent.read_dir_utf8()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .strip_prefix(file_name)
+            .is_some_and(|suffix| suffix.starts_with('.') && suffix.ends_with(".o"))
+        {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+fn is_macho_binary(binary_path: &Utf8Path) -> io::Result<bool> {
+    let mut file = fs::File::open(binary_path)?;
+    let mut magic = [0u8; 4];
+    match file.read_exact(&mut magic) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(error) => return Err(error),
+    }
+
+    const MACHO_MAGICS: [[u8; 4]; 8] = [
+        [0xfe, 0xed, 0xfa, 0xce],
+        [0xce, 0xfa, 0xed, 0xfe],
+        [0xfe, 0xed, 0xfa, 0xcf],
+        [0xcf, 0xfa, 0xed, 0xfe],
+        [0xca, 0xfe, 0xba, 0xbe],
+        [0xbe, 0xba, 0xfe, 0xca],
+        [0xca, 0xfe, 0xba, 0xbf],
+        [0xbf, 0xba, 0xfe, 0xca],
+    ];
+    Ok(MACHO_MAGICS.contains(&magic))
+}
+
+#[cfg(target_os = "macos")]
+fn truncate_debug_output(output: &str) -> String {
+    const LIMIT: usize = 4096;
+    if output.len() <= LIMIT {
+        return output.to_owned();
+    }
+
+    let mut end = LIMIT;
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &output[..end])
+}
+
 /// The part of the archive process that is currently in progress.
 ///
 /// This is used for better warnings and errors.
@@ -947,5 +1151,35 @@ mod tests {
         );
         ArchiveFormat::autodetect("foo".as_ref()).unwrap_err();
         ArchiveFormat::autodetect("/".as_ref()).unwrap_err();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_has_unpacked_debug_info() {
+        let dir = camino_tempfile::tempdir().unwrap();
+        let binary = dir.path().join("test-bin");
+        fs::write(&binary, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        assert!(!has_unpacked_debug_info(&binary).unwrap());
+
+        fs::write(dir.path().join("test-bin.abc.def.rcgu.o"), b"object").unwrap();
+        assert!(has_unpacked_debug_info(&binary).unwrap());
+
+        let elf_binary = dir.path().join("elf-bin");
+        fs::write(&elf_binary, b"\x7fELF").unwrap();
+        fs::write(dir.path().join("elf-bin.abc.rcgu.o"), b"object").unwrap();
+        assert!(!has_unpacked_debug_info(&elf_binary).unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_truncate_debug_output() {
+        let short = "short output";
+        assert_eq!(truncate_debug_output(short), short);
+
+        let long = "é".repeat(3000);
+        let truncated = truncate_debug_output(&long);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.len() <= 4099);
+        assert!(truncated.is_char_boundary(truncated.len() - 3));
     }
 }

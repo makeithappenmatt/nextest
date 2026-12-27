@@ -9,7 +9,7 @@ use crate::{
     write_str::WriteStr,
 };
 use camino::{Utf8Path, Utf8PathBuf};
-use cargo_metadata::{Artifact, BuildScript, Message, PackageId, TargetKind};
+use cargo_metadata::{Artifact, ArtifactDebuginfo, BuildScript, Message, PackageId, TargetKind};
 use guppy::graph::PackageGraph;
 use nextest_metadata::{
     BinaryListSummary, BuildPlatform, RustBinaryId, RustNonTestBinaryKind,
@@ -40,12 +40,16 @@ pub struct RustTestBinary {
     /// (Proc-macro tests are built for the host.)
     pub build_platform: BuildPlatform,
 
-    /// Paths to split debug info files reported by Cargo, such as `.dSYM`
-    /// bundles on macOS.
+    /// Paths to split debug info bundles reported by Cargo (currently `.dSYM`
+    /// bundles).
     ///
     /// These paths are not stored in binary-list summaries: archives include
     /// the files themselves alongside the binaries.
     pub(crate) split_debug_info_paths: Vec<Utf8PathBuf>,
+
+    /// Whether this binary was built with debug info enabled.
+    #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
+    pub(crate) has_debug_info: bool,
 }
 
 /// The list of Rust test binaries built by Cargo.
@@ -92,6 +96,7 @@ impl BinaryList {
                 id: bin.binary_id,
                 build_platform: bin.build_platform,
                 split_debug_info_paths: vec![],
+                has_debug_info: false,
             })
             .collect();
         Ok(Self {
@@ -406,6 +411,7 @@ impl<'g> BinaryListBuildState<'g> {
                     id,
                     build_platform: platform,
                     split_debug_info_paths,
+                    has_debug_info: artifact.profile.debuginfo != ArtifactDebuginfo::None,
                 });
             } else if artifact
                 .target
@@ -772,6 +778,7 @@ mod tests {
             name: "fake-binary".to_owned(),
             build_platform: BuildPlatform::Target,
             split_debug_info_paths: vec![],
+            has_debug_info: false,
         };
         let fake_macro_test = RustTestBinary {
             id: "fake-macro::proc-macro/fake-macro".into(),
@@ -782,6 +789,7 @@ mod tests {
             name: "fake-macro".to_owned(),
             build_platform: BuildPlatform::Host,
             split_debug_info_paths: vec![],
+            has_debug_info: false,
         };
 
         let fake_triple = TargetTriple {
@@ -1033,6 +1041,7 @@ mod tests {
         assert_eq!(from_lines.rust_binaries.len(), 1);
         let binary = &from_lines.rust_binaries[0];
         assert_eq!(binary.split_debug_info_paths, [dsym_path]);
+        assert!(binary.has_debug_info);
 
         assert_eq!(
             from_lines

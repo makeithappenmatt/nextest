@@ -41,6 +41,7 @@ This command creates an archive with the following contents:
 - Cargo-related metadata, at the location `target/nextest/cargo-metadata.json`.
 - Metadata about test binaries, at the location `target/nextest/binaries-metadata.json`.
 - All test binaries.
+- Split debug info bundles (`.dSYM`) for test binaries on macOS. If Cargo is using the default `split-debuginfo = "unpacked"`, nextest creates these bundles with `dsymutil` while archiving.
 - Other relevant files:
 
   - Dynamic libraries that test binaries might link to.
@@ -48,6 +49,10 @@ This command creates an archive with the following contents:
   - <!-- md:version 0.9.66 --> Build script output directories for workspace packages that have associated test binaries.
 
     Currently, `OUT_DIR`s are only archived one level deep to avoid bloating archives too much. In the future, we may add configuration to archive more or less of the output directory. If you have a use case that would benefit from this, please [file an issue](https://github.com/nextest-rs/nextest/issues/new).
+
+!!! warning "Archive size and performance"
+
+    Including split debug info can make archives significantly larger and slow down both archiving and extraction. Nextest warns when it includes split debug info. Support for split debug info is currently limited to macOS.
 
 !!! info "Source code"
 

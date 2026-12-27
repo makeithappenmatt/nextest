@@ -1635,6 +1635,31 @@ pub enum ArchiveCreateError {
     #[error("error writing to archive")]
     OutputArchiveIo(#[source] std::io::Error),
 
+    /// An error occurred while creating a temporary directory for split debug info.
+    #[error("error creating temporary directory for split debug info")]
+    SplitDebugInfoTempDir(#[source] std::io::Error),
+
+    /// An error occurred while running `dsymutil`.
+    #[error("failed to run `dsymutil` for test binary `{binary}`")]
+    RunDsymutil {
+        /// The test binary for which `dsymutil` was run.
+        binary: Utf8PathBuf,
+
+        /// The error that occurred.
+        #[source]
+        error: std::io::Error,
+    },
+
+    /// `dsymutil` did not produce a usable debug info bundle.
+    #[error("`dsymutil` failed for test binary `{binary}`: {message}")]
+    DsymutilFailed {
+        /// The test binary for which `dsymutil` was run.
+        binary: Utf8PathBuf,
+
+        /// A description of why `dsymutil` failed.
+        message: String,
+    },
+
     /// An error occurred in the reporter.
     #[error("error reporting archive status")]
     ReporterIo(#[source] std::io::Error),
