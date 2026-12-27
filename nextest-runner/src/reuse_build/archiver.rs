@@ -469,6 +469,7 @@ impl<'a, W: Write> Archiver<'a, W> {
 
         // Write all discovered binaries into the archive. Test binaries
         // are in the build directory (never uplifted by Cargo).
+        let mut split_debug_info_warning_emitted = false;
         for binary in &self.binary_list.rust_binaries {
             let rel_path = binary
                 .path
@@ -479,6 +480,32 @@ impl<'a, W: Write> Archiver<'a, W> {
             let rel_path = convert_rel_path_to_forward_slash(&rel_path);
 
             self.append_file(ArchiveStep::TestBinaries, &binary.path, &rel_path)?;
+
+            for debug_info_path in &binary.split_debug_info_paths {
+                let Some((src_path, rel_path)) = self.split_debug_info_path(debug_info_path) else {
+                    debug!(
+                        target: "nextest-runner",
+                        "skipping split debug info path `{debug_info_path}` because it is not \
+                         within the target or build directory",
+                    );
+                    continue;
+                };
+
+                if !split_debug_info_warning_emitted {
+                    callback(ArchiveEvent::SplitDebugInfoIncluded)
+                        .map_err(ArchiveCreateError::ReporterIo)?;
+                    split_debug_info_warning_emitted = true;
+                }
+
+                self.append_path_recursive(
+                    ArchiveStep::SplitDebugInfo,
+                    &src_path,
+                    &rel_path,
+                    RecursionDepth::Infinite,
+                    false,
+                    callback,
+                )?;
+            }
         }
         for non_test_binary in self.binary_list.rust_build_meta.non_test_binaries.files() {
             let src_path = self
@@ -633,6 +660,42 @@ impl<'a, W: Write> Archiver<'a, W> {
     // ---
     // Helper methods
     // ---
+
+    fn split_debug_info_path(
+        &self,
+        debug_info_path: &Utf8Path,
+    ) -> Option<(Utf8PathBuf, Utf8PathBuf)> {
+        self.split_debug_info_path_for(
+            debug_info_path,
+            &self.binary_list.rust_build_meta.build_directory,
+            &self.binary_list.rust_build_meta.target_directory,
+        )
+    }
+
+    fn split_debug_info_path_for(
+        &self,
+        debug_info_path: &Utf8Path,
+        build_directory: &Utf8Path,
+        target_directory: &Utf8Path,
+    ) -> Option<(Utf8PathBuf, Utf8PathBuf)> {
+        let (rel_path, src_path) =
+            if let Ok(rel_path) = debug_info_path.strip_prefix(build_directory) {
+                (
+                    rel_path,
+                    self.path_mapper.map_build_path(debug_info_path.to_owned()),
+                )
+            } else if let Ok(rel_path) = debug_info_path.strip_prefix(target_directory) {
+                (
+                    rel_path,
+                    self.path_mapper.map_target_path(debug_info_path.to_owned()),
+                )
+            } else {
+                return None;
+            };
+
+        let archive_path = Utf8Path::new("target").join(rel_path);
+        Some((src_path, convert_rel_path_to_forward_slash(&archive_path)))
+    }
 
     fn append_from_memory(&mut self, name: &str, contents: &str) -> Result<(), ArchiveCreateError> {
         let mut header = tar::Header::new_gnu();
@@ -835,6 +898,9 @@ pub enum ArchiveStep {
     /// Test binaries are being archived.
     TestBinaries,
 
+    /// Split debug info is being archived.
+    SplitDebugInfo,
+
     /// Non-test binaries are being archived.
     NonTestBinaries,
 
@@ -855,6 +921,7 @@ impl fmt::Display for ArchiveStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TestBinaries => write!(f, "test binaries"),
+            Self::SplitDebugInfo => write!(f, "split debug info"),
             Self::NonTestBinaries => write!(f, "non-test binaries"),
             Self::BuildScriptOutDirs => write!(f, "build script output directories"),
             Self::LinkedPaths => write!(f, "linked paths"),

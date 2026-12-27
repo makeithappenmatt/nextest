@@ -1706,6 +1706,106 @@ fn test_archive_with_unsupported_test_filter() {
     );
 }
 
+#[cfg(target_os = "macos")]
+fn write_split_debug_info_project(project_root: &Utf8Path) {
+    fs::create_dir_all(project_root.join("src")).unwrap();
+    fs::create_dir_all(project_root.join("tests")).unwrap();
+    fs::write(
+        project_root.join("Cargo.toml"),
+        r#"[package]
+name = "split-debug-info-test"
+version = "0.1.0"
+edition = "2024"
+"#,
+    )
+    .unwrap();
+    fs::write(project_root.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        project_root.join("tests/debug_info.rs"),
+        r#"#[test]
+fn backtrace_has_source() {
+    let rendered = std::backtrace::Backtrace::force_capture().to_string();
+    assert!(rendered.contains("tests/debug_info.rs:"), "{rendered}");
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_archive_includes_packed_split_debug_info() {
+    let env_info = set_env_vars_for_test();
+    let temp_dir = Utf8TempDir::new().expect("created a temp dir");
+    let temp_root = temp_dir
+        .path()
+        .canonicalize_utf8()
+        .expect("canonicalized temp dir");
+    let project_root = temp_root.join("project");
+    write_split_debug_info_project(&project_root);
+
+    let manifest_path = project_root.join("Cargo.toml");
+    let target_dir = temp_root.join("target");
+    let archive_file = temp_root.join("split-debug-info.tar.zst");
+
+    let archive_output = CargoNextestCli::for_test(&env_info)
+        .current_dir(&project_root)
+        .args([
+            "--manifest-path",
+            manifest_path.as_str(),
+            "archive",
+            "--archive-file",
+            archive_file.as_str(),
+            "--workspace",
+            "--all-targets",
+            "--target-dir",
+            target_dir.as_str(),
+        ])
+        .env("RUSTFLAGS", "-C split-debuginfo=packed")
+        .unchecked(true)
+        .output();
+    assert!(
+        archive_output.exit_status.success(),
+        "archive command failed: {archive_output}"
+    );
+    assert!(
+        archive_output
+            .stderr_as_str()
+            .contains("including split debug info"),
+        "expected a split debug info warning: {archive_output}"
+    );
+
+    let paths = archive_entry_paths(&archive_file);
+    assert!(
+        paths
+            .iter()
+            .any(|path| { path.to_string().contains(".dSYM/Contents/Resources/DWARF/") }),
+        "packed split debug info was missing from the archive: {paths:?}"
+    );
+
+    // Remove the original build directory so that symbolization can only
+    // succeed if the archive contains the debug info.
+    fs::remove_dir_all(&target_dir).unwrap();
+    let extract_dir = temp_root.join("extract");
+    fs::create_dir_all(&extract_dir).unwrap();
+
+    let run_output = CargoNextestCli::for_test(&env_info)
+        .current_dir(&project_root)
+        .args([
+            "run",
+            "--archive-file",
+            archive_file.as_str(),
+            "--extract-to",
+            extract_dir.as_str(),
+        ])
+        .unchecked(true)
+        .output();
+    assert!(
+        run_output.exit_status.success(),
+        "running tests from the archive failed: {run_output}"
+    );
+}
+
 fn check_archive_contents(
     env_info: &TestEnvInfo,
     filter: &str,

@@ -39,6 +39,13 @@ pub struct RustTestBinary {
     /// Platform for which this binary was built.
     /// (Proc-macro tests are built for the host.)
     pub build_platform: BuildPlatform,
+
+    /// Paths to split debug info files reported by Cargo, such as `.dSYM`
+    /// bundles on macOS.
+    ///
+    /// These paths are not stored in binary-list summaries: archives include
+    /// the files themselves alongside the binaries.
+    pub(crate) split_debug_info_paths: Vec<Utf8PathBuf>,
 }
 
 /// The list of Rust test binaries built by Cargo.
@@ -84,6 +91,7 @@ impl BinaryList {
                 kind: bin.kind,
                 id: bin.binary_id,
                 build_platform: bin.build_platform,
+                split_debug_info_paths: vec![],
             })
             .collect();
         Ok(Self {
@@ -324,7 +332,10 @@ impl<'g> BinaryListBuildState<'g> {
     }
 
     fn process_artifact(&mut self, artifact: Artifact) -> Result<(), FromMessagesError> {
-        if let Some(path) = artifact.executable {
+        let executable = artifact.executable;
+        let filenames = artifact.filenames;
+
+        if let Some(path) = executable {
             self.detect_base_output_dir(&path);
 
             if artifact.profile.test {
@@ -377,6 +388,16 @@ impl<'g> BinaryListBuildState<'g> {
                 // Construct the binary ID from the package and build target.
                 let id = RustBinaryId::from_parts(package.name(), &computed_kind, &name);
 
+                let split_debug_info_paths = filenames
+                    .into_iter()
+                    .filter(|filename| {
+                        filename != &path
+                            && filename
+                                .file_name()
+                                .is_some_and(|name| name.ends_with(".dSYM"))
+                    })
+                    .collect();
+
                 self.rust_binaries.push(RustTestBinary {
                     path,
                     package_id,
@@ -384,6 +405,7 @@ impl<'g> BinaryListBuildState<'g> {
                     name,
                     id,
                     build_platform: platform,
+                    split_debug_info_paths,
                 });
             } else if artifact
                 .target
@@ -415,7 +437,7 @@ impl<'g> BinaryListBuildState<'g> {
             .any(|x| matches!(x, TargetKind::DyLib | TargetKind::CDyLib))
         {
             // Also look for and grab dynamic libraries to store in archives.
-            for filename in artifact.filenames {
+            for filename in filenames {
                 if let Ok(rel_path) = filename.strip_prefix(&self.rust_build_meta.target_directory)
                 {
                     let non_test_binary = RustNonTestBinarySummary {
@@ -749,6 +771,7 @@ mod tests {
             kind: RustTestBinaryKind::LIB,
             name: "fake-binary".to_owned(),
             build_platform: BuildPlatform::Target,
+            split_debug_info_paths: vec![],
         };
         let fake_macro_test = RustTestBinary {
             id: "fake-macro::proc-macro/fake-macro".into(),
@@ -758,6 +781,7 @@ mod tests {
             kind: RustTestBinaryKind::PROC_MACRO,
             name: "fake-macro".to_owned(),
             build_platform: BuildPlatform::Host,
+            split_debug_info_paths: vec![],
         };
 
         let fake_triple = TargetTriple {
@@ -976,10 +1000,11 @@ mod tests {
             .build_directory()
             .expect("fixture sets build_directory")
             .join("debug/deps/metadata_helper-test");
+        let dsym_path = Utf8PathBuf::from(format!("{artifact_path}.dSYM"));
         let compiler_artifact = artifact_json(
             package.name(),
             &["lib"],
-            std::slice::from_ref(&artifact_path),
+            &[artifact_path.clone(), dsym_path.clone()],
             Some(&artifact_path),
             TestTarget::Yes,
         );
@@ -1005,6 +1030,9 @@ mod tests {
             btreeset! { Utf8PathBuf::from("debug") },
             "base output directory detected from the artifact's executable path"
         );
+        assert_eq!(from_lines.rust_binaries.len(), 1);
+        let binary = &from_lines.rust_binaries[0];
+        assert_eq!(binary.split_debug_info_paths, [dsym_path]);
 
         assert_eq!(
             from_lines
@@ -1474,7 +1502,7 @@ mod tests {
             },
             "profile": {
                 "opt_level": "0",
-                "debuginfo": 0,
+                "debuginfo": if is_test { 2 } else { 0 },
                 "debug_assertions": true,
                 "overflow_checks": true,
                 "test": is_test

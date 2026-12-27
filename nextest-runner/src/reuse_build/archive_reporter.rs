@@ -66,6 +66,14 @@ impl ArchiveReporter {
                     "could not find standard library for host (proc macro tests may not work): {error}"
                 )?;
             }
+            ArchiveEvent::SplitDebugInfoIncluded => {
+                write!(writer, "{:>12} ", "Warning".style(self.styles.warning))?;
+                writeln!(
+                    writer,
+                    "including split debug info may make archives larger and slow down \
+                     archiving and extraction"
+                )?;
+            }
             ArchiveEvent::ExtraPathMissing { path, warn } => {
                 if warn {
                     write!(writer, "{:>12} ", "Warning".style(self.styles.warning))?;
@@ -376,6 +384,11 @@ pub enum ArchiveEvent<'a> {
         error: &'a str,
     },
 
+    /// Split debug info is included in the archive.
+    ///
+    /// This is emitted at most once per archive.
+    SplitDebugInfoIncluded,
+
     /// A provided extra path did not exist.
     ExtraPathMissing {
         /// The path that was missing.
@@ -682,5 +695,21 @@ mod tests {
         reporter.report_counts(counts, &mut buffer).unwrap();
 
         assert_eq!(buffer, expected);
+    }
+
+    #[test]
+    fn test_report_split_debug_info_warning() {
+        let mut reporter = ArchiveReporter::new(false, Redactor::noop());
+        let mut buffer = String::new();
+
+        reporter
+            .report_event(ArchiveEvent::SplitDebugInfoIncluded, &mut buffer)
+            .unwrap();
+
+        assert_eq!(
+            buffer,
+            "     Warning including split debug info may make archives larger and slow down \
+             archiving and extraction\n"
+        );
     }
 }
